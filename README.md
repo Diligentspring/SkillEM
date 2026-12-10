@@ -1,6 +1,23 @@
 # SkillEM
 
-SkillEM 根据固定的成功执行轨迹推断可复用 skill，再联合训练 skill 生成与条件执行。工程参考本地 SearchLM-ExSkill，Search 环境、提示模板、动作投影和 EM 评分对齐已固定版本的 SkillRL。
+SkillEM 从成功执行轨迹推断可复用 skill，再联合训练 skill 生成与条件执行。Search 环境、动作投影和精确匹配评分沿用固定版本的 SkillRL。仓库提供在线 IS-EM 和基于固定轨迹的离线训练。
+
+## 在线 IS-EM
+
+当前实验配置 `search_online_fixed_reference_is_em.json` 使用固定 SkillBank。E5 为每道题取 top‑1 参考，模型根据题目和参考生成五字段 skill。每题采 8 条轨迹，从验证成功的轨迹中随机选一条进入 IS-EM。训练前的 Round 0 和后续验证共用同一份 128 题集合。
+
+准备数据、模型和检索服务后，在仓库根目录运行以下命令。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export RETRIEVER_EXTERNAL=1 RETRIEVER_PORT=8033
+bash scripts/run_online_fixed_reference.sh smoke
+bash scripts/run_online_fixed_reference.sh train
+```
+
+该入口使用 4 卡 FSDP、BF16 和 FlashAttention 2。配置、检索服务启动方式、基线比较和产物路径见 [在线实验说明](docs/online-is-em.md)。本地四进程 FSDP 测试用合成轨迹覆盖 Round 0、训练、验证和测试。真实实验成绩以各次运行的记录为准。
+
+## 离线训练模型
 
 ```text
 训练：问题 x + 成功轨迹 y → skill 后验 z → 联合 M-step
@@ -181,7 +198,7 @@ M-step 对每个任务的后验期望等权平均，skill 与动作内部保留 
 
 `scripts/prepare_skillrl_data.py` 可把相同任务划分导出为 SkillRL parquet；`scripts/run_skillrl_baseline.sh` 在上游独立环境运行官方 GRPO，并强制提供训练/验证文件和非零步数预算。上游 Search SkillBank 的 `query_type_skills` 与加载器读取的 `task_specific_skills` 不一致；比较原样运行与 schema 修正版时应分别命名并记录差异。wrapper 默认保留上游原样行为。`scripts/normalize_skill_bank.py` 可生成单独命名的修正版；已生成 `data/search_skills_schema_corrected.json`。使用修正版时，通过 Hydra 的 `env.skills_only_memory.skills_json_path` 参数显式指定它。
 
-完整比较需要相同底座、成功轨迹、任务划分、adapter 容量及计算预算，并报告多随机种子。当前 HF 参考实现按序列执行，支持单设备全参数或 LoRA；没有实现 verl 分布式训练或 vLLM 高吞吐 rollout。本地验证不包括 7B GPU 训练、完整 Wiki18 检索和七项完整 QA 成绩。材料实际下载状态见 `materials/status.json`，验证记录见 `materials/verification.json`。
+完整比较需要匹配底座、任务划分、训练方式和计算预算，并报告多个随机种子。离线 CLI 支持单设备全参数或 LoRA。在线入口使用 PyTorch FSDP 和 Hugging Face 批处理。材料记录见 `materials/status.json`，早期离线验证记录见 `materials/verification.json`。
 
 ## 来源
 
