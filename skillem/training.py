@@ -118,7 +118,8 @@ def train(theta, tasks, config, output, phi=None, resume=False, validation_fn=No
     if phi and ({id(p) for p in theta.model.parameters()} & {id(p) for p in phi.model.parameters()}):
         raise ValueError("Theta and phi must have independent parameters")
     if phi and (theta.tokenizer.get_vocab() != phi.tokenizer.get_vocab()
-                or theta.eos != phi.eos or theta.max_field_tokens != phi.max_field_tokens
+                or theta.eos != phi.eos
+                or any(theta.field_token_limit(name) != phi.field_token_limit(name) for name in FIELDS)
                 or set(theta.banned) != set(phi.banned)
                 or theta.model.config.vocab_size != phi.model.config.vocab_size):
         raise ValueError("Theta and phi must use the same latent token support")

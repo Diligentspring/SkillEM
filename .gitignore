@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 *.egg-info/
 materials/SkillRL-*/
@@ -11,6 +12,15 @@ materials/models/
 materials/retrieval/
 runs/
 data/processed*/
+data/**/*.jsonl
+*.safetensors
+*.pt
+*.pth
+*.parquet
+*.log
+*.pid
+*.pem
+*.key
 .DS_Store
 .env
 .env.*

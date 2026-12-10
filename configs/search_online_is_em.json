@@ -1,0 +1,35 @@
+{
+  "method": "online_is_em",
+  "seed": 0,
+  "learning_rate": 0.000001,
+  "m_epochs": 1,
+  "validation_per_source": 16,
+  "test_per_source": 16,
+  "is_em": {"samples": 16, "proposal": "prior"},
+  "model": {
+    "name": "materials/models/Search-7B-SFT",
+    "device": "cuda",
+    "dtype": "bfloat16",
+    "attn_implementation": "flash_attention_2",
+    "gradient_checkpointing": true,
+    "lora_rank": 0,
+    "field_token_limits": {"steps": 256},
+    "max_context": 16384
+  },
+  "environment": {"url": "http://127.0.0.1:8031/retrieve", "topk": 3, "timeout": 300, "max_steps": 4, "temperature": 1.0},
+  "parallel": {
+    "global_batch_tasks": 256, "sequence_batch_size": 8, "max_padded_tokens": 16384,
+    "generation_batch_size": 8, "rollout_batch_size": 8,
+    "retrieval_workers": 3, "e_step_task_batch": 4, "max_grad_norm": 1.0, "log_every_updates": 1
+  },
+  "online": {
+    "batches": 100, "collect_tasks": 256, "rollouts_per_task": 4,
+    "validate_every_batches": 5, "checkpoint_every_batches": 10, "bank_update_every_steps": 10,
+    "bank_encoder": "materials/models/e5-base-v2",
+    "seed_bank": "data/search_skills_schema_corrected.json",
+    "retrieval_threshold": 0.80, "near_duplicate_threshold": 0.97,
+    "bank_capacity": 128, "probe_pool_per_source": 128,
+    "candidate_count": 2, "recent_batches": 10,
+    "probe_count": 8, "probe_min_gain": 0.125
+  }
+}
