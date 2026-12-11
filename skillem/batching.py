@@ -55,7 +55,7 @@ def packs(items, size, tokens, length=lambda x: x.length, *, logit_rows=None):
 def skill_sequences(model, task, skill):
     model._validate_skill(skill)
     previous = {}
-    for name in FIELDS:
+    for name in getattr(model, 'skill_fields', FIELDS):
         yield Sequence(model._field_prompt(task.public(), name, previous, 'prior'),
                        tuple(skill.token_ids[name]), True, field=name)
         previous[name] = {'text': skill.fields[name], 'token_ids': list(skill.token_ids[name])}
@@ -221,7 +221,7 @@ def sample_batch(model, prefixes, rngs, bounded=False, temperature=1., *, field=
 @torch.no_grad()
 def sample_priors(model, tasks, rngs, batch_size, token_budget):
     fields, tokens, previous = [{} for _ in tasks], [{} for _ in tasks], [{} for _ in tasks]
-    for name in FIELDS:
+    for name in getattr(model, 'skill_fields', FIELDS):
         reserved = model.field_token_limit(name) + 1
         requests = [(i, model._field_prompt(t.public(), name, previous[i], 'prior')) for i, t in enumerate(tasks)]
         for batch in packs(requests, batch_size, token_budget, length=lambda v: len(v[1]) + reserved):

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import torch
 
-from .model import HFModel
+from .model import ContextOverflow, HFModel
 from .online_routing import permits
-from .schema import FIELDS, Skill, Task
+from .schema import FIELDS, SKILLRL_FIELDS, Skill, Task
 from .search import execution_prompt
 
 
@@ -89,6 +89,8 @@ class OnlineModel(HFModel):
         steps = list(history)
         prefix = encode(steps)
         limit = self.max_context - self.max_action_tokens
+        if self.max_prompt_tokens is not None:
+            limit = min(limit, self.max_prompt_tokens)
         # Truncate only observations, oldest first. Use the same rule when
         # generating and scoring, and leave the saved tool output intact.
         for i in range(max(0, len(steps) - self.history_length), len(steps)):
@@ -103,6 +105,8 @@ class OnlineModel(HFModel):
                 text = self.tokenizer.decode(tokens, skip_special_tokens=False) + ' [observation trimmed]'
                 steps[i] = replace(steps[i], observation=text)
                 prefix = encode(steps)
+        if self.max_prompt_tokens is not None and len(prefix) > limit:
+            raise ContextOverflow(f'Prompt cannot fit in the {limit}-token budget after trimming observations')
         return prefix
 
 
@@ -167,6 +171,8 @@ class Retriever:
         matches = self.ranked(tasks, entries, cache, applicability_only=True)
         return [attach(task, entry, version) for task, (entry, _, _) in zip(tasks, matches)]
 
+    assign_references = assign_top1
+
     def accepts(self, entry, score, margin):
         if entry is None:
             return False
@@ -181,7 +187,7 @@ class Retriever:
                 for task, (e, s, m) in zip(tasks, self.ranked(tasks, entries, cache))]
 
 
-def seed_entries(path):
+def seed_entries(path, *, skillrl_schema=False):
     if not path:
         return []
     raw = json.loads(Path(path).read_text())
@@ -189,10 +195,10 @@ def seed_entries(path):
     records = [*raw.get('general_skills', []), *(row for group in specific.values() for row in group)]
     entries = {}
     for row in records:
-        entry = BankEntry(row['skill_id'], 1, Skill(dict(zip(FIELDS, (
-            row.get('when_to_apply', ''), '', row['principle'],
-            'Check the final answer against retrieved evidence.', '',
-        )))))
+        fields = ({key: row[key] for key in SKILLRL_FIELDS} if skillrl_schema else
+                  dict(zip(FIELDS, (row.get('when_to_apply', ''), '', row['principle'],
+                                    'Check the final answer against retrieved evidence.', ''))))
+        entry = BankEntry(row['skill_id'], 1, Skill(fields))
         if entry.id in entries:
             raise ValueError(f'Duplicate seed skill ID: {entry.id}')
         entries[entry.id] = entry

@@ -24,15 +24,21 @@ class ContextOverflow(ValueError):
 
 
 class HFModel:
+    skill_fields = FIELDS
+
     def __init__(self, model, tokenizer, max_field_tokens=64, max_action_tokens=700,
-                 max_context=8192, history_length=4, inject_initial=True, field_token_limits=None):
+                 max_context=8192, history_length=4, inject_initial=True, field_token_limits=None,
+                 max_prompt_tokens=None):
         self.model, self.tokenizer = model, tokenizer
         self.max_field_tokens, self.max_action_tokens = max_field_tokens, max_action_tokens
         self.field_token_limits = dict(field_token_limits or {})
-        if any(field not in FIELDS or type(limit) is not int or limit < 1
+        if any(field not in self.skill_fields or type(limit) is not int or limit < 1
                for field, limit in self.field_token_limits.items()):
             raise ValueError('Field token overrides must use known skill fields and positive integers')
         self.max_context, self.history_length = max_context, history_length
+        self.max_prompt_tokens = max_prompt_tokens
+        if max_prompt_tokens is not None and not 0 < max_prompt_tokens <= max_context - max_action_tokens:
+            raise ValueError('The prompt and action limits must fit in the context')
         self.inject_initial = inject_initial
         if tokenizer.eos_token_id is None or min(max_field_tokens, max_action_tokens) < 1:
             raise ValueError("Need an EOS token and positive generation limits")
@@ -193,7 +199,7 @@ class HFModel:
 
     def _full_sample(self, task, rng, mode):
         fields, tokens, previous = {}, {}, {}
-        for name in FIELDS:
+        for name in self.skill_fields:
             ids = self._sample(self._field_prompt(task, name, previous, mode), rng, bounded=True, field=name)
             tokens[name], fields[name] = ids, self._decode(ids)
             previous[name] = {"text": fields[name], "token_ids": list(ids)}
@@ -204,7 +210,7 @@ class HFModel:
         if mode == "prior":
             task = task.public()
         previous = {}
-        for name in FIELDS:
+        for name in self.skill_fields:
             yield self.sequence_logprob(self._field_prompt(task, name, previous, mode),
                                        skill.token_ids[name], bounded=True, field=name)
             previous[name] = {"text": skill.fields[name], "token_ids": list(skill.token_ids[name])}
@@ -213,15 +219,15 @@ class HFModel:
         return torch.stack(list(self.iter_skill_scores(task, skill, mode))).sum()
 
     def _validate_skill(self, skill):
-        if not skill.token_ids:
+        if tuple(skill.fields) != self.skill_fields or not skill.token_ids:
             raise ValueError("HF latent skills require exact token IDs; use encode_skill for initialization")
-        for k in FIELDS:
+        for k in self.skill_fields:
             if self._decode(skill.token_ids[k]) != skill.fields[k]:
                 raise ValueError("Skill text differs from its latent token IDs")
 
     def encode_skill(self, fields):
         tokens = {}
-        for name in FIELDS:
+        for name in self.skill_fields:
             ids = self.tokenizer.encode(fields[name], add_special_tokens=False)
             if self.eos in ids or any(i in self.banned for i in ids) or len(ids) > self.field_token_limit(name):
                 raise ValueError(f'Initial skill field {name} exceeds its supported tokens')
@@ -247,7 +253,7 @@ class HFModel:
     def log_field(self, task, current, candidate, name, mode):
         self._validate_skill(candidate)
         if any(current.fields[k] != candidate.fields[k] or current.token_ids[k] != candidate.token_ids[k]
-               for k in FIELDS if k != name):
+               for k in self.skill_fields if k != name):
             raise ValueError("A field proposal changed another block")
         return self.sequence_logprob(self._field_prompt(task, name, mode=mode, current=current),
                                     candidate.token_ids[name], bounded=True, field=name)
@@ -287,6 +293,8 @@ class HFModel:
                         "inject_initial": self.inject_initial}
         if self.field_token_limits:
             distribution['field_token_limits'] = self.field_token_limits
+        if self.max_prompt_tokens is not None:
+            distribution['max_prompt_tokens'] = self.max_prompt_tokens
         write_json(path / "skillem_model.json", {
             "base_model": getattr(self, "base_model", None), "base_revision": getattr(self, "base_revision", None),
             "adapter": hasattr(self.model, "peft_config"),

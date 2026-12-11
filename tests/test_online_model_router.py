@@ -15,8 +15,9 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from skillem.batching import Sequence, packs, score_batch
 from skillem.online_bank import BankEntry, Retriever, attach
-from skillem.online_model_router import FixedReferenceModel, route_draws
-from skillem.schema import FIELDS, Skill, write_tasks
+from skillem.online_model_router import FixedReferenceModel, QuestionAdaptedSkillRLModel, route_draws
+from skillem.schema import FIELDS, SKILLRL_FIELDS, Skill, write_tasks
+from skillem.shared_retrieval import DATA_NAMES, MODEL_ID, MODEL_REVISION, file_hash, matching_settings
 
 
 def test_routing_strata_are_corrected_and_projection_budget_packs():
@@ -65,8 +66,23 @@ def test_fixed_reference_is_visible_only_to_skill_generation(tiny_model, task, m
     assert 'unique_generated_text' in prompts[-1] and 'unique_reference_text' not in prompts[-1]
 
 
-@pytest.mark.parametrize('fixed', [False, True], ids=['model-routed', 'fixed-reference'])
-def test_four_rank_online_smoke(tmp_path, tiny_model, task, fixed):
+def test_question_adapted_generation_matches_current_question(tiny_model, task, monkeypatch):
+    model = QuestionAdaptedSkillRLModel(tiny_model.model, tiny_model.tokenizer)
+    reference = BankEntry('reference', 1, Skill(dict.fromkeys(SKILLRL_FIELDS, 'retrieved evidence workflow')))
+    public = attach(task, reference, 0).public()
+    monkeypatch.setattr(model, '_chat', lambda body: body)
+    for field in ('title', 'principle'):
+        prompt = model._field_prompt(public, field)
+        assert f'Question: {task.question}' in prompt
+        assert 'tailored to the specific question' in prompt
+        assert 'retrieved evidence workflow' in prompt
+        assert '3–5' not in prompt and '1–2' not in prompt
+
+
+@pytest.mark.parametrize('profile', ['model_routed', 'fixed_reference', 'skillrl_aligned'])
+def test_online_distributed_smoke(tmp_path, tiny_model, task, profile):
+    fixed = profile != 'model_routed'
+    ranks = 6 if profile == 'skillrl_aligned' else 4
     tokenizer = tiny_model.tokenizer
     tokenizer.add_tokens(['A', 'B'])
     model = Qwen2ForCausalLM(Qwen2Config(vocab_size=len(tokenizer), hidden_size=16,
@@ -84,7 +100,6 @@ def test_four_rank_online_smoke(tmp_path, tiny_model, task, fixed):
     bank.write_text(json.dumps({'general_skills': [{'skill_id': 'seed', 'principle': 'search 0',
                                                     'when_to_apply': '0'}]}))
     root = Path(__file__).resolve().parents[1]
-    profile = 'fixed_reference' if fixed else 'model_routed'
     config = json.loads((root/f'configs/search_online_{profile}_is_em.json').read_text())
     config.update(validation_per_source=validation_count//2, test_per_source=2)
     config['model'].update(name=str(initial), device='cpu', dtype='float32', attn_implementation='sdpa',
@@ -92,6 +107,28 @@ def test_four_rank_online_smoke(tmp_path, tiny_model, task, fixed):
     config['online'].update(batches=1, collect_tasks=8, seed_bank=str(bank), probe_pool_per_source=2)
     config['is_em']['samples'] = 4
     config['parallel'].update(sequence_batch_size=4, max_logit_rows=16, e_step_task_batch=2)
+    if profile == 'skillrl_aligned':
+        from skillem.schema import read_tasks
+        config['model']['max_prompt_tokens'] = 1500
+        config['model']['field_token_limits'] = {'principle': 3}
+        plan_path = tmp_path/'plan.json'
+        files = {name: tmp_path/f'{name}.jsonl' for name in DATA_NAMES}
+        groups = {
+            group: [{'skill_id': f'{group}_{i}', 'title': 'Find facts',
+                     'principle': 'Search', 'when_to_apply': 'Any question'} for i in range(6)]
+            for group in ('general', 'task_specific')
+        }
+        bank.write_text(json.dumps({'general_skills': groups['general'],
+                                    'task_specific_skills': {'nq': groups['task_specific']}}))
+        skills = {row['skill_id']: {'group': group} for group, rows in groups.items() for row in rows}
+        plan_path.write_text(json.dumps({
+            'version': 2, 'model': MODEL_ID, 'revision': MODEL_REVISION,
+            'settings': matching_settings(config), 'seed_bank_sha256': file_hash(bank),
+            'inputs': {name: file_hash(path) for name, path in files.items()},
+            'questions': {row.question: list(skills) for path in files.values() for row in read_tasks(path)},
+            'skills': skills, 'mistakes': [],
+        }))
+        config['shared_retrieval']['plan'] = str(plan_path)
     config_path = tmp_path/'config.json'
     config_path.write_text(json.dumps(config))
     driver = tmp_path/'driver.py'
@@ -101,7 +138,7 @@ from pathlib import Path
 import sys
 import torch
 from skillem.batching import selective_logits
-from skillem.online_model_router import FixedReferenceModel
+from skillem.online_model_router import FixedReferenceModel, SkillRLAlignedModel
 from skillem.schema import Step
 import skillem.online_training as online
 torch.set_num_threads(1)
@@ -112,7 +149,10 @@ def scripted(model, rows, client, seed, *args):
     result = []
     for t in rows:
         if isinstance(model, FixedReferenceModel):
-            assert t.reference.id == 'seed'
+            if isinstance(model, SkillRLAlignedModel):
+                assert len(t.reference.id.split('+')) == 12
+            else:
+                assert t.reference.id == 'seed'
             assert 'decision' not in t.metadata
             if t.split == 'train':
                 run = Path(sys.argv[sys.argv.index('--output')+1])
@@ -140,14 +180,19 @@ def checked_wrap(*args):
     assert selective_logits(backend)
     return backend
 online.wrap_model = checked_wrap
-online.main()
+if '--run-dir' in sys.argv:
+    from skillem import round0_test
+    round0_test.E5 = Encoder
+    round0_test.main()
+else:
+    online.main()
 ''')
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         port = listener.getsockname()[1]
     out = tmp_path/'run'
     command = [sys.executable, '-m', 'torch.distributed.run', '--master-addr=127.0.0.1',
-        f'--master-port={port}', '--nproc_per_node=4', str(driver), '--config', str(config_path),
+        f'--master-port={port}', f'--nproc_per_node={ranks}', str(driver), '--config', str(config_path),
         '--train', str(tmp_path/'train.jsonl'), '--validation', str(tmp_path/'validation.jsonl'),
         '--test', str(tmp_path/'test.jsonl'), '--output', str(out)]
     subprocess_opts = {'cwd': root,
@@ -169,15 +214,19 @@ online.main()
     split = [losses[k] for k in ('decision_loss', 'skill_loss', 'execution_loss') if k in losses]
     assert all(math.isfinite(v) and v > 0 for v in split)
     assert sum(split) == pytest.approx(losses['train_loss'], rel=1e-6)
-    for i in range(4):
+    for i in range(ranks):
         cases = [json.loads(line) for line in (directory/f'mstep-cases-rank-{i:03d}.jsonl').read_text().splitlines()]
         posterior = [json.loads(line) for line in (directory/f'posterior-rank-{i:03d}.jsonl').read_text().splitlines()]
-        assert len(cases) == len(posterior) == 2
+        assert len(cases) == len(posterior) == len(range(i, 8, ranks))
         for case, record in zip(sorted(cases, key=lambda r: r['task_id']), sorted(posterior, key=lambda r: r['task_id'])):
-            assert case['retrieved_skill_id'] == 'seed'
+            if profile == 'skillrl_aligned':
+                assert len(case['retrieved_skill_ids']) == 12
+                assert set(case['representative']['skill']['fields']) == {'title', 'principle', 'when_to_apply'}
+            else:
+                assert case['retrieved_skill_id'] == 'seed'
             i_best = case['representative_index']
             if fixed:
-                assert record['retrieved_skill_id'] == 'seed'
+                assert record['retrieved_skill_id'] == case['retrieved_skill_id']
                 assert len(record['skills']) == 4
                 assert case['representative'] == {'skill': record['skills'][i_best], 'weight': record['weights'][i_best]}
                 assert case['y_draw'] in (0, 1) and 'prior_load' not in case
@@ -195,14 +244,23 @@ online.main()
         assert baseline['step'] == 0 and baseline['validation'] == metrics['validation']
         assert metrics['validation_delta_from_round0'] == final['best_validation_delta_from_round0'] == 0
         assert not (initial_dir/'train-curve.jsonl').exists()
-        for i in range(4):
+        for i in range(ranks):
             name = f'validation/episodes-rank-{i:03d}.jsonl'
             assert (initial_dir/name).read_bytes() == (directory/name).read_bytes()
             raw = (directory/f'collection-rank-{i:03d}.jsonl').read_text().splitlines()
-            assert len(raw) == 16
+            assert len(raw) == 8 * len(range(i, 8, ranks))
         plot = runpy.run_path(str(root/'scripts/plot_a800_curves.py'))
         assert [p['step'] for p in plot['load_points'](out/'train')[1]] == [0, 1]
         baseline_mtime = baseline_path.stat().st_mtime_ns
         resumed = subprocess.run(command, **subprocess_opts)
         assert resumed.returncode == 0, resumed.stdout
         assert 'Final test already complete' in resumed.stdout and baseline_path.stat().st_mtime_ns == baseline_mtime
+        final_path = out/'evaluation/complete.json'
+        trained_report = final_path.read_bytes()
+        eval_command = [*command[:7], '--run-dir', str(out), '--repo-dir', str(root)]
+        evaluated = subprocess.run(eval_command, **subprocess_opts)
+        assert evaluated.returncode == 0, evaluated.stdout
+        report = json.loads((out/'evaluation-round0/complete.json').read_text())
+        assert report['round'] == 0 and report['model'] == str(initial.resolve())
+        assert report['metrics'] == final['metrics']
+        assert final_path.read_bytes() == trained_report

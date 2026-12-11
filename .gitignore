@@ -11,6 +11,7 @@ materials/datasets/
 materials/models/
 materials/retrieval/
 runs/
+reference-plans/
 data/processed*/
 data/**/*.jsonl
 *.safetensors

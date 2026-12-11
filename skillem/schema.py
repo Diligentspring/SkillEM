@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 FIELDS = ("when_to_apply", "preconditions", "steps", "verification", "recovery")
+SKILLRL_FIELDS = ("title", "principle", "when_to_apply")
 BENCHMARKS = ("nq", "triviaqa", "popqa", "hotpotqa", "2wikimultihopqa", "musique", "bamboogle")
 
 
@@ -22,9 +23,9 @@ class Skill:
     token_ids: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     def __post_init__(self):
-        if tuple(self.fields) != FIELDS or not all(isinstance(v, str) for v in self.fields.values()):
-            raise ValueError(f"Skill fields must occur in fixed order {FIELDS}")
-        if self.token_ids and set(self.token_ids) != set(FIELDS):
+        if tuple(self.fields) not in (FIELDS, SKILLRL_FIELDS) or not all(isinstance(v, str) for v in self.fields.values()):
+            raise ValueError("Skill fields must match a supported schema in order")
+        if self.token_ids and self.token_ids.keys() != self.fields.keys():
             raise ValueError("A token skill must contain IDs for every field")
 
     def key(self) -> str:
@@ -34,7 +35,7 @@ class Skill:
         return "\n".join(f"{k}: {v}" for k, v in self.fields.items())
 
     def replace(self, name: str, value: str, ids: tuple[int, ...] | None = None) -> Skill:
-        if name not in FIELDS:
+        if name not in self.fields:
             raise ValueError(name)
         fields, tokens = dict(self.fields), dict(self.token_ids)
         fields[name] = value
@@ -49,7 +50,10 @@ class Skill:
 
     @classmethod
     def from_dict(cls, d: dict) -> Skill:
-        return cls({k: d["fields"][k] for k in FIELDS},
+        order = next((schema for schema in (FIELDS, SKILLRL_FIELDS) if set(schema) == d["fields"].keys()), None)
+        if order is None:
+            raise ValueError("Unknown saved skill field schema")
+        return cls({k: d["fields"][k] for k in order},
                    {k: tuple(v) for k, v in d.get("token_ids", {}).items()})
 
 

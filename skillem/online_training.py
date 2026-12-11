@@ -27,11 +27,15 @@ from .model import ContextOverflow
 from .online_accel import ConcurrentSearch
 from .online_bank import BankEntry, E5, OnlineModel, Retriever, attach, seed_entries
 from .online_calibration import calibrate, draw_slots
-from .online_model_router import FixedReferenceModel, LearnedRoutingModel, joint_posteriors, route_evaluation, routed_sequences
+from .online_model_router import (
+    FixedReferenceModel, LearnedRoutingModel, QuestionAdaptedSkillRLModel, SkillRLAlignedModel,
+    joint_posteriors, route_evaluation, routed_sequences,
+)
 from .online_review import review_bank
 from .online_task_pairs import collect_task_pairs, complete_slots, evaluation_gate, pair_metrics
 from .online_resume import collection_file, import_first_collection, read_collection, validate_collection
 from .schema import Skill, fingerprint, read_tasks, write_json, write_tasks
+from .shared_retrieval import DATA_NAMES, SharedReferenceRetriever, load_plan, matching_settings
 from .training import make_optimizer
 
 
@@ -92,8 +96,11 @@ def split_inputs(train, validation, test, config):
 def options_for_model(config, *, device, dtype, checkpoint=None):
     options = {**config['model'], 'device': str(device), 'dtype': dtype, 'gradient_checkpointing': False}
     initial = options.pop('name')
-    if config.get('fixed_reference'):
-        cls = FixedReferenceModel
+    if fixed := config.get('fixed_reference'):
+        if fixed.get('skillrl_prompt') == 'question-adapted':
+            cls = QuestionAdaptedSkillRLModel
+        else:
+            cls = SkillRLAlignedModel if fixed.get('skillrl_schema') else FixedReferenceModel
     else:
         cls = LearnedRoutingModel if config.get('model_routing') else OnlineModel
     return cls.load(str(checkpoint or initial), **options)
@@ -261,9 +268,12 @@ def infer_posterior(model, selected, config, iteration, directory, timing=None):
                           {'weights': [s.weight for s in samples], 'skills': [s.skill.to_dict() for s in samples]})
                 if fixed:
                     detail['retrieved_skill_id'] = task.reference.id
-                    lengths = [len(s.skill.token_ids['steps']) - 1 for s in samples]
-                    diagnostics.update(mean_steps_tokens=sum(lengths)/len(lengths),
-                                       steps_at_limit=sum(n == model.field_token_limit('steps') for n in lengths))
+                    field = 'principle' if fixed.get('skillrl_schema') else 'steps'
+                    lengths = [len(s.skill.token_ids[field]) - 1 for s in samples]
+                    diagnostics.update({f'mean_{field}_tokens': sum(lengths)/len(lengths),
+                                        f'{field}_at_limit': sum(n == model.field_token_limit(field) for n in lengths)})
+                    if fixed.get('skillrl_schema'):
+                        detail['retrieved_skill_ids'] = task.reference.id.split('+')
                 handle.write(json.dumps({'task_id': tid, **detail, 'diagnostics': diagnostics}) + '\n')
             handle.flush()
             log(f'batch={iteration} E-step {offset+len(batch)}/{len(tasks)} elapsed={time.monotonic()-started:.1f}s')
@@ -309,6 +319,8 @@ def update_model(model, optimizer, local, posterior, ids, config, iteration, ste
                         point.update(y_arm=task.metadata['paired_arm'],
                                      prior_load=next((math.exp(s.log_p_route) for s in samples if s.load), 0.),
                                      posterior_load=sum(s.weight for s in samples if s.load))
+                    if config.get('fixed_reference', {}).get('skillrl_schema'):
+                        point['retrieved_skill_ids'] = task.reference.id.split('+')
                     out.write(json.dumps(point, ensure_ascii=False) + '\n')
         if rank() == 0:
             point = {'round': iteration, 'step': step, 'train_loss': float(reduced),
@@ -330,7 +342,7 @@ def assess(model, tasks, config, directory, seed, *, model_router=None, fixed_ro
     output = directory/f'episodes-rank-{rank():03d}.jsonl'
     if fixed_router is not None:
         retriever, entries, version = fixed_router
-        local = retriever.assign_top1(local, entries, version)
+        local = retriever.assign_references(local, entries, version)
         local = complete_slots(model, local, config, seed, output, rollout_rows,
                                config['fixed_reference']['slot_retries'])
         failures = sum(bool(t.metadata.get('resource_failure')) for t in local)
@@ -497,6 +509,7 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
     training, probes, validation, test = split_inputs(*(read_tasks(path) for path in files), config)
     model_routing = config.get('model_routing')
     fixed_reference = config.get('fixed_reference')
+    aligned_schema = bool(fixed_reference and fixed_reference.get('skillrl_schema'))
     frozen_bank = model_routing or fixed_reference
     train_by_id = {} if frozen_bank else {t.task_id: t for t in training}
     opts, seed = config['online'], config.get('seed', 0)
@@ -505,6 +518,18 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
                 'code': {name: sha(Path(__file__).with_name(name)) for name in
                          ('online_training.py', 'online_bank.py', 'online_accel.py', 'online_resume.py', 'batching.py', 'model.py', 'fsdp_training.py')},
                 'seed_bank': sha(Path(opts['seed_bank'])) if opts['seed_bank'] else None}
+    shared = config.get('shared_retrieval')
+    plan = None
+    if shared:
+        plan_path = Path(shared['plan'])
+        plan = load_plan(plan_path)
+        input_hashes = dict(zip(DATA_NAMES, identity['files'].values(), strict=True))
+        if (plan['settings'] != matching_settings(config) or plan['inputs'] != input_hashes
+                or plan['seed_bank_sha256'] != identity['seed_bank']
+                or (plan['version'] == 2) != aligned_schema):
+            raise ValueError('The shared plan must match the training schedule, datasets and fixed SkillBank')
+        identity['shared_references'] = sha(plan_path)
+        identity['code']['shared_retrieval.py'] = sha(Path(__file__).with_name('shared_retrieval.py'))
     paired = config.get('paired')
     task_pairs = paired and paired.get('collection') == 'per_task'
     calibration, calibrated_rows = None, None
@@ -541,7 +566,7 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
         identity['calibration'] = sha(calibrated)
     if frozen_bank:
         identity['code']['online_model_router.py'] = sha(Path(__file__).with_name('online_model_router.py'))
-        fixed_bank = bank_state(seed_entries(opts['seed_bank']), 0)
+        fixed_bank = bank_state(seed_entries(opts['seed_bank'], skillrl_schema=aligned_schema), 0)
         if fixed_reference and not fixed_bank['entries']:
             raise ValueError('Fixed-reference runs need a nonempty seed SkillBank')
         identity['fixed_bank'] = fingerprint(fixed_bank)
@@ -576,7 +601,7 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
     best = state.get('best')
     recent = state.get('recent', [])
     refreshed_at = state.get('refreshed_at', 0)
-    bank = state.get('bank') or bank_state(seed_entries(opts['seed_bank']), 0)
+    bank = state.get('bank') or (fixed_bank if frozen_bank else bank_state(seed_entries(opts['seed_bank']), 0))
     if frozen_bank and bank != fixed_bank:
         raise ValueError('Checkpoint SkillBank differs from the fixed snapshot')
     version = bank['version']
@@ -586,7 +611,8 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
     gate = calibration['gate'] if calibration else None
     if task_pairs:
         gate = state.get('routing_gate', {'enabled': False, 'score': -1., 'margin': 0.})
-    retriever = Retriever(E5(opts['bank_encoder']), opts.get('retrieval_threshold'), gate=gate)
+    retriever = (SharedReferenceRetriever(plan) if plan is not None else
+                 Retriever(E5(opts['bank_encoder']), opts.get('retrieval_threshold'), gate=gate))
     baseline_path = train_root/'round-000'/'metrics.json'
     baseline = json.loads(baseline_path.read_text()) if fixed_reference and baseline_path.exists() else None
     if fixed_reference and start and baseline is None:
@@ -678,7 +704,7 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
                     selected = {tid: replace(task, reference=retrieved[tid]) for tid, task in selected.items()}
             else:
                 if not (calibration and batch == 1):
-                    route_inputs = retriever.assign_top1 if fixed_reference else retriever.assign
+                    route_inputs = retriever.assign_references if fixed_reference else retriever.assign
                     local_tasks = route_inputs(raw[rank()::world()], entries, version, cache=False)
                 selected, stats = collect(inference, local_tasks, config, batch, directory, imported_dir,
                                           calibrated_rows if batch == 1 else None)
@@ -695,6 +721,7 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
                 raise RuntimeError('All questions have unfinished rollout slots; inspect collection logs before resuming')
             if not frozen_bank:
                 recent = (recent + [batch_stats])[-opts['recent_batches']:]
+            step_before_update = step
             if ids:
                 phase_start = time.monotonic()
                 inference.model.to('cpu')
@@ -741,7 +768,10 @@ def run(config, files, root, device, import_collection_from=None, calibrate_only
             if rank() == 0:
                 write_json(directory / 'bank.json', bank)
             improved = False
-            if batch == opts['batches'] or batch % opts['validate_every_batches'] == 0:
+            update_interval = opts.get('validate_every_updates') if shared else None
+            validation_due = (step // update_interval > step_before_update // update_interval
+                              if update_interval else batch % opts['validate_every_batches'] == 0)
+            if batch == opts['batches'] or validation_due:
                 phase_start = time.monotonic()
                 if fixed_reference:
                     scores = assess(inference, validation, config, directory/'validation', f'{seed}:validation',
@@ -846,6 +876,11 @@ def main():
     if int(config['is_em']['samples']) < 1:
         parser.error('IS-EM sample count must be positive')
     online = config['online']
+    shared = config.get('shared_retrieval')
+    if shared and (not fixed or not shared.get('plan') or online.get('validate_every_updates', 0) < 1):
+        parser.error('Shared retrieval requires the fixed-reference profile, a plan and a validation interval')
+    if fixed and fixed.get('skillrl_schema') and not shared:
+        parser.error('The SkillRL field schema requires the hierarchical Qwen3 reference plan')
     paired = config.get('paired')
     task_pairs = paired and paired.get('collection') == 'per_task'
     if fixed:
@@ -894,10 +929,13 @@ def main():
         parser.error('Positive batch and evaluation limits required')
     cuda = config['model']['device'] == 'cuda'
     device = torch.device('cuda', int(os.environ['LOCAL_RANK'])) if cuda else torch.device('cpu')
+    training_ranks = config['parallel'].get('training_ranks', 4)
+    if training_ranks not in (4, 6):
+        parser.error('Expected a four-rank or six-rank profile')
     if cuda:
-        if (int(os.environ['WORLD_SIZE']) != 4 or config['model']['dtype'] != 'bfloat16'
+        if (int(os.environ['WORLD_SIZE']) != training_ranks or config['model']['dtype'] != 'bfloat16'
                 or config['model']['attn_implementation'] != 'flash_attention_2'):
-            parser.error('Expected four ranks with BF16 FlashAttention 2')
+            parser.error(f'Expected {training_ranks} ranks with BF16 FlashAttention 2')
         torch.cuda.set_device(device)
     dist.init_process_group('nccl' if cuda else 'gloo', timeout=timedelta(hours=12))
     try:

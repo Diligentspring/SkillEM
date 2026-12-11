@@ -1,21 +1,20 @@
 # SkillEM
 
-SkillEM 从成功执行轨迹推断可复用 skill，再联合训练 skill 生成与条件执行。Search 环境、动作投影和精确匹配评分沿用固定版本的 SkillRL。仓库提供在线 IS-EM 和基于固定轨迹的离线训练。
+SkillEM 从成功的搜索执行轨迹推断技能，再联合训练技能生成与条件执行。当前主实验是六卡在线 IS-EM，使用 SkillRL 的 Search SkillBank、动作投影和精确匹配评分。
 
-## 在线 IS-EM
+## 主实验
 
-当前实验配置 `search_online_fixed_reference_is_em.json` 使用固定 SkillBank。E5 为每道题取 top‑1 参考，模型根据题目和参考生成五字段 skill。每题采 8 条轨迹，从验证成功的轨迹中随机选一条进入 IS-EM。训练前的 Round 0 和后续验证共用同一份 128 题集合。
+`online-is-em-skillrl-aligned-6gpu-1000b-001` 每批处理 64 道 NQ 或 HotpotQA 题，最多运行 1,000 批。每题采 8 条轨迹，从通过验证的轨迹中随机选一条。E 步为每道入选题采 16 个技能候选，按成功轨迹的执行似然加权。M 步使用这些权重联合更新技能生成与轨迹执行。
 
-准备数据、模型和检索服务后，在仓库根目录运行以下命令。
+| 项目 | 当前配置 |
+| --- | --- |
+| 技能检索 | Qwen3-Embedding-0.6B。固定 SkillBank 分别返回 6 条通用技能和 6 条题型技能 |
+| 技能生成 | Search-7B-SFT 读取题目和参考，输出 `title`、`principle`、`when_to_apply`。内容 token 上限为 32、1,024、256 |
+| Wikipedia 检索 | E5-base-v2、Wiki-18、GPU Flat，每次返回 3 篇文档 |
+| 训练 | 6 卡 FSDP、BF16、FlashAttention 2、全参数更新，学习率 1e-6 |
+| 验证与测试 | Round 0、每 5 次优化器更新和末批验证同一份 128 题。训练后自动测试验证 Macro EM 最高的训练后 checkpoint，正式测试共 112 题 |
 
-```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-export RETRIEVER_EXTERNAL=1 RETRIEVER_PORT=8033
-bash scripts/run_online_fixed_reference.sh smoke
-bash scripts/run_online_fixed_reference.sh train
-```
-
-该入口使用 4 卡 FSDP、BF16 和 FlashAttention 2。配置、检索服务启动方式、基线比较和产物路径见 [在线实验说明](docs/online-is-em.md)。本地四进程 FSDP 测试用合成轨迹覆盖 Round 0、训练、验证和测试。真实实验成绩以各次运行的记录为准。
+正式入口是 `scripts/run_online_skillrl_aligned.sh`，读取预计算的参考计划和 `configs/search_online_skillrl_aligned_is_em.json`。服务器安装、材料准备、检索服务、短跑和正式启动见 [六卡实验指南](docs/skillrl-aligned-is-em.md)。训练曲线、候选技能和评估文件的路径见 [在线 IS-EM 产物说明](docs/online-is-em.md)。
 
 ## 离线训练模型
 

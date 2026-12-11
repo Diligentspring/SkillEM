@@ -12,6 +12,7 @@ from .batching import Sequence, execution_sequences, packs, sample_priors, score
 from .inference import PosteriorSample
 from .math_utils import logsumexp, softmax, weight_diagnostics
 from .online_bank import OnlineModel, attach
+from .schema import SKILLRL_FIELDS
 
 
 FIELD_INSTRUCTIONS = {
@@ -47,6 +48,49 @@ class FixedReferenceModel(ProcedureModel):
     def procedure_request(self, reference):
         return ('Write a self-contained procedure for this question pattern. Use the reference as guidance: '
                 'keep or adapt applicable steps and devise what is needed for the rest.')
+
+
+class SkillRLAlignedModel(FixedReferenceModel):
+    skill_fields = SKILLRL_FIELDS
+    field_instructions = {
+        'title': 'Give a short descriptive title in 3–5 words.',
+        'principle': 'State the reusable action or decision rule in 1–2 concise sentences.',
+        'when_to_apply': 'State a concrete, observable condition that triggers this skill.',
+    }
+    request = (
+        'Write one concise, actionable and transferable skill for an agent that answers questions '
+        'by issuing search queries, reading retrieved documents and using evidence. '
+        'Use the retrieved guidance to identify a procedure that fits this question pattern. '
+    )
+
+    def _field_prompt(self, task, field, previous=None, mode='prior', current=None):
+        if mode != 'prior' or task.reference is None:
+            raise ValueError('The aligned skill generator requires retrieved references and prior mode')
+        references = task.reference.skill.fields['principle']
+        body = (
+            f'{self.request}Include a way to avoid a likely failure where helpful. '
+            'Leave instance-specific answers and evidence out of the skill.\n'
+            f'Question: {task.question}\n{references}\n'
+        )
+        if previous:
+            completed = '\n'.join(f"{name}: {value['text']}" for name, value in previous.items())
+            body += f'Completed fields:\n{completed}\n'
+        body += f'Field: {field}\n{self.field_instructions[field]}\nOutput only this field, then end.'
+        return self._chat(body)
+
+
+class QuestionAdaptedSkillRLModel(SkillRLAlignedModel):
+    field_instructions = {
+        'title': 'Give a descriptive title for the skill you chose for this question.',
+        'principle': 'Describe the actions or decision rules that help solve this question.',
+        'when_to_apply': SkillRLAlignedModel.field_instructions['when_to_apply'],
+    }
+    request = (
+        'Write one actionable skill tailored to the specific question below for an agent that answers questions '
+        'by issuing search queries, reading retrieved documents and using evidence. '
+        'Choose and adapt the retrieved guidance to the entities, relations and evidence needs of this question. '
+        'Write a self-contained procedure the agent can follow for this question and similar ones. '
+    )
 
 
 class LearnedRoutingModel(ProcedureModel):
